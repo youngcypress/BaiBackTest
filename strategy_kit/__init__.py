@@ -1,0 +1,16 @@
+"""strategy-kit：极简策略回测 + 实盘模拟框架（pandas/numpy only）。"""
+from .backtest import BacktestResult, BacktestSpec, run_backtest
+from .data import DailyPanel, etf_daily, fund_nav_daily, stock_daily
+from .metrics import risk_metrics, risk_return_table, window_returns
+from .paper import PaperBook
+from .pool import etf_pool, fund_pool, index_members, stock_pool
+
+__version__ = '0.1.0'
+
+__all__ = [
+    'DailyPanel', 'stock_daily', 'etf_daily', 'fund_nav_daily',
+    'stock_pool', 'index_members', 'etf_pool', 'fund_pool',
+    'BacktestSpec', 'BacktestResult', 'run_backtest',
+    'risk_metrics', 'window_returns', 'risk_return_table',
+    'PaperBook',
+]

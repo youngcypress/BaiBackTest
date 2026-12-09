@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strategy-kit"
+version = "0.1.0"
+description = "Ultra-light A-share strategy backtesting + paper trading framework (pandas/numpy only)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["pandas", "numpy"]
+
+[tool.setuptools]
+packages = ["strategy_kit"]

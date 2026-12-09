@@ -1,0 +1,90 @@
+"""strategy_kit 自检：python tests/selfcheck.py 全部 assert 通过即 OK。
+
+纯合成数据，不依赖任何外部数据文件。
+"""
+import math
+import os
+import sys
+import tempfile
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from strategy_kit import (BacktestSpec, PaperBook, risk_metrics,  # noqa: E402
+                          risk_return_table, run_backtest)
+
+
+def synth() -> pd.DataFrame:
+    """30 只股票 × 3 年日价（固定种子，可复现）。"""
+    rng = np.random.default_rng(7)
+    dates = pd.bdate_range('2022-01-03', '2024-12-31')
+    codes = [f'{i:06d}.SZ' for i in range(1, 31)]
+    rets = rng.normal(0.0003, 0.015, size=(len(dates), len(codes)))
+    return pd.DataFrame(10 * np.cumprod(1 + rets, axis=0),
+                        index=dates, columns=codes)
+
+
+def main():
+    close = synth()
+    signal = close.pct_change(20)
+    res = run_backtest(close, signal,
+                       BacktestSpec(rebalance='M', top_n=0.2, cost_bps=0))
+
+    # 1) nav 长度 = 交易日数，且无 NaN
+    assert len(res.nav) == len(close), (len(res.nav), len(close))
+    assert res.nav.notna().all()
+
+    # 2) picks 每期只数 = ceil(可选数 × top_n)
+    for t, ch in res.picks.items():
+        valid = int(signal.loc[t].notna().sum())
+        assert len(ch) == math.ceil(valid * 0.2), (t, len(ch), valid)
+
+    # 3) cost_bps>0 时 nav 更低
+    res_c = run_backtest(close, signal,
+                         BacktestSpec(rebalance='M', top_n=0.2, cost_bps=50))
+    assert res_c.nav.iloc[-1] < res.nav.iloc[-1]
+
+    # 4) risk_return_table：6 指标 × 2 行 × 5 窗全非空
+    table = risk_return_table(res.nav, close.mean(axis=1))
+    assert len(table['rows']) == 6 and len(table['windows']) == 5
+    for row in table['rows']:
+        assert len(row['series']) == 2
+        for s in row['series']:
+            assert len(s['values']) == 5
+            assert all(v is not None for v in s['values']), \
+                (row['metric'], s['name'], s['values'])
+
+    # 5) maxdd ≤ 0
+    assert risk_metrics(res.nav)['maxdd'] <= 0
+
+    # 7) 信号日期=自然月末标签(可能非交易日)时不得丢调仓月（对齐回归，
+    #    曾因 2010-01-31 周日标签被 reindex 整行丢掉 68 个月）：
+    #    同一月度信号，交易日标签 vs 自然月末标签，调仓次数必须一致
+    me_tr = signal.index.to_series().groupby(signal.index.to_period('M')).max()
+    sig_m = signal.loc[me_tr.values]                      # 每月最后交易日标签
+    sig_c = sig_m.copy()
+    sig_c.index = sig_c.index.to_period('M').to_timestamp('M')  # 换自然月末(含周末)
+    res_m = run_backtest(close, sig_m, BacktestSpec(rebalance='M', top_n=0.2))
+    res_c = run_backtest(close, sig_c, BacktestSpec(rebalance='M', top_n=0.2))
+    n_months = close.index.to_period('M').nunique()
+    assert len(res_c.picks) == len(res_m.picks), (len(res_c.picks), len(res_m.picks))
+    assert len(res_c.picks) >= n_months - 2, (len(res_c.picks), n_months)
+
+    # 6) paper 全流程：total>0 且 ledger 行数>0，且可重新 open
+    with tempfile.TemporaryDirectory() as td:
+        book = PaperBook.create(td, 'demo', {'cost_bps': 0.0},
+                                initial_cash=100_000.0)
+        book.set_target('2024-01-02', {'AAA': 0.5, 'BBB': 0.5})
+        orders = book.rebalance('2024-01-02', {'AAA': 10.0, 'BBB': 20.0})
+        assert len(orders) == 2
+        book.mark('2024-01-03', {'AAA': 10.5, 'BBB': 19.0})
+        rep = book.report()
+        assert rep['total_value'] > 0 and len(book.ledger) > 0
+        assert PaperBook.open(td, 'demo').report()['total_value'] > 0
+
+    print('selfcheck OK')
+
+
+if __name__ == '__main__':
+    main()
