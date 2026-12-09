@@ -31,7 +31,8 @@ An ultra-light strategy backtesting + paper-trading framework for China A-share 
 ## Installation
 
 ```bash
-pip install -e .          # from the repo root
+pip install -e .            # engine: pandas + numpy only
+pip install -e ".[paper]"   # + pyarrow — needed only for PaperBook ledger I/O
 # or simply add the strategy_kit/ directory to sys.path
 ```
 
