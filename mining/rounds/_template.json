@@ -1,0 +1,27 @@
+{
+  "round": 1,
+  "hypothesis": "one line: signal + universe + rebalance style",
+  "reason": "why this direction is worth trying",
+  "concise_observation": "key observation from the previous round",
+  "concise_justification": "why this round deserves effort (first rounds = simple low-turnover first)",
+  "concise_knowledge": "lesson carried into future rounds",
+  "next_hypothesis": "suggested direction after this round (goes to feedback.new_hypothesis)",
+  "signal": "close.pct_change(60)",
+  "pool": "universe description (informational)",
+  "rebalance": "M",
+  "top_n": 0.1,
+  "weight": "equal",
+  "cost_bps": 5,
+  "benchmark": "index description (informational)",
+  "start": "2010-01-01",
+  "warmup": 80,
+  "factors": {"alias": "FactorNameOrPath/to/factor.csv"},
+  "paths": {
+    "close_db": "/path/to/warehouse.db (sqlite: stock_adj_close)",
+    "pool_csv": "/path/to/pool.csv (column stockid)",
+    "bench_csv": "/path/to/bench.csv (columns date + index)",
+    "bench_col": "000985.CSI",
+    "factors_cache": "/path/to/factor_cache (optional: <Name>.parquet)",
+    "factors_pkl": "/path/to/factors.pkl (optional fallback)"
+  }
+}
