@@ -27,7 +27,8 @@ def main():
     # ---- 2. 信号 + 回测 ----
     signal = close.pct_change(20)                       # 20 日动量
     spec = BacktestSpec(rebalance='M', top_n=0.2, cost_bps=5)
-    bench = close.mean(axis=1)                          # 等权基准净值
+    # 等权基准须用收益净值：(1+日收益均值).cumprod()；close.mean(axis=1) 是价格均值，不是组合净值
+    bench = (1 + close.pct_change().mean(axis=1)).cumprod()
     res = run_backtest(close, signal, spec, benchmark=bench)
 
     print('== risk_metrics ==')

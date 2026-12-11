@@ -34,8 +34,8 @@ def _seg6(nav: pd.Series) -> list:
     vol = float(ret.std() * np.sqrt(252))
     sharpe = ann / vol if vol > 0 else None
     maxdd = float((nav / nav.cummax() - 1).min())
-    # maxdd=0（单边上涨/走平）时卡玛无定义 → 给有限值保证全非空
-    kama = ann / abs(maxdd) if maxdd < 0 else (float('inf') if ann > 0 else 0.0)
+    # maxdd=0（单边上涨/走平）时卡玛无定义 → None（JSON 安全，inf 会炸前端）
+    kama = ann / abs(maxdd) if maxdd < 0 else None
     return [total, ann, vol, sharpe, maxdd, kama]
 
 
@@ -50,7 +50,7 @@ def risk_metrics(nav, periods_per_year: int = 252) -> dict:
     vol = float(ret.std() * np.sqrt(periods_per_year))
     sharpe = ann / vol if vol > 0 else None
     maxdd = float((nav / nav.cummax() - 1).min())
-    calmar = ann / abs(maxdd) if maxdd < 0 else (float('inf') if ann > 0 else 0.0)
+    calmar = ann / abs(maxdd) if maxdd < 0 else None
     return {'ann_ret': ann, 'ann_vol': vol, 'sharpe': sharpe,
             'maxdd': maxdd, 'calmar': calmar}
 

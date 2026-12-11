@@ -77,14 +77,14 @@ class PaperBook:
     def rebalance(self, date, prices: dict[str, float]) -> list[dict]:
         """按目标权重以收盘价成交（整股向下取整），返回订单并落盘。
 
-        卖出先执行保证现金充足；cost_bps 按 spec 从现金扣除。
+        卖出先执行并即时扣费；买入费用从卖出后现金里出，
+        现金不足时买入等比缩量，保证现金不为负（双边费用均出自现金）。
         """
         pos = self.state['positions']
         cash = float(self.state['cash'])
-        cost_bps = float(self.state.get('spec', {}).get('cost_bps', 0.0))
+        f = float(self.state.get('spec', {}).get('cost_bps', 0.0)) / 1e4
         total = cash + sum(pos[c] * prices[c] for c in pos)
-        # 预留费用：全仓买入时 (1+f) 反推预算，现金不为负
-        budget = total / (1 + cost_bps / 1e4)
+        budget = total / (1 + f)
 
         codes = set(self._target) | set(pos)
         orders = []
@@ -96,12 +96,27 @@ class PaperBook:
                                'qty': abs(delta), 'price': float(prices[c]),
                                'amount': abs(delta) * float(prices[c])})
         orders.sort(key=lambda o: 0 if o['side'] == 'sell' else 1)
+
+        buys = []
         for o in orders:
-            cash += o['amount'] if o['side'] == 'sell' else -o['amount']
-            pos[o['code']] = pos.get(o['code'], 0) + \
-                (-o['qty'] if o['side'] == 'sell' else o['qty'])
-        if orders:
-            cash -= sum(o['amount'] for o in orders) * cost_bps / 1e4
+            if o['side'] == 'sell':
+                cash += o['amount'] * (1 - f)
+                pos[o['code']] = pos.get(o['code'], 0) - o['qty']
+            else:
+                buys.append(o)
+        # 买入含费总额超出卖出后现金 → 等比缩量（全仓换股的典型场景）
+        buy_sum = sum(o['amount'] for o in buys)
+        if buys and buy_sum * (1 + f) > cash:
+            scale = cash / (buy_sum * (1 + f))
+            for o in buys:
+                o['qty'] = int(o['qty'] * scale)
+                o['amount'] = o['qty'] * o['price']
+        for o in buys:
+            if not o['qty']:
+                continue
+            cash -= o['amount'] * (1 + f)
+            pos[o['code']] = pos.get(o['code'], 0) + o['qty']
+        orders = [o for o in orders if o['qty']]
         self.state['positions'] = {c: q for c, q in pos.items() if q}
         self.state['cash'] = cash
         self._append_ledger(date, prices)

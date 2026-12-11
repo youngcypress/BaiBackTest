@@ -45,15 +45,20 @@ def main():
                          BacktestSpec(rebalance='M', top_n=0.2, cost_bps=50))
     assert res_c.nav.iloc[-1] < res.nav.iloc[-1]
 
-    # 4) risk_return_table：6 指标 × 2 行 × 5 窗全非空
-    table = risk_return_table(res.nav, close.mean(axis=1))
+    # 4) risk_return_table：6 指标 × 2 行 × 5 窗全非空或有限
+    #    （卡玛在 maxdd=0 窗口为 None，不得出现 inf——inf 序列化 JSON 会炸前端）
+    table = risk_return_table(res.nav,
+                              (1 + close.pct_change().mean(axis=1)).cumprod())
     assert len(table['rows']) == 6 and len(table['windows']) == 5
     for row in table['rows']:
         assert len(row['series']) == 2
         for s in row['series']:
             assert len(s['values']) == 5
-            assert all(v is not None for v in s['values']), \
+            assert all(v is None or math.isfinite(v) for v in s['values']), \
                 (row['metric'], s['name'], s['values'])
+            if row['metric'] != '卡玛比率':
+                assert all(v is not None for v in s['values']), \
+                    (row['metric'], s['name'], s['values'])
 
     # 5) maxdd ≤ 0
     assert risk_metrics(res.nav)['maxdd'] <= 0
@@ -82,6 +87,15 @@ def main():
         rep = book.report()
         assert rep['total_value'] > 0 and len(book.ledger) > 0
         assert PaperBook.open(td, 'demo').report()['total_value'] > 0
+
+        # 全仓换股 + 双边费用后现金不得为负（WorkBuddy 实测报告的负现金回归）
+        book2 = PaperBook.create(td, 'swap', {'cost_bps': 10.0},
+                                 initial_cash=100_000.0)
+        book2.set_target('2024-01-02', {'AAA': 1.0})
+        book2.rebalance('2024-01-02', {'AAA': 10.0, 'BBB': 20.0})
+        book2.set_target('2024-01-03', {'BBB': 1.0})
+        book2.rebalance('2024-01-03', {'AAA': 10.0, 'BBB': 20.0})
+        assert book2.state['cash'] >= 0, book2.state['cash']
 
     print('selfcheck OK')
 
