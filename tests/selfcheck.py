@@ -97,6 +97,13 @@ def main():
         book2.rebalance('2024-01-03', {'AAA': 10.0, 'BBB': 20.0})
         assert book2.state['cash'] >= 0, book2.state['cash']
 
+    # mining 的 spearman 替代实现（pairwise rank + pearson，不依赖 scipy）与理论值一致
+    sa = pd.DataFrame([[1.0, 2, 3], [3, 1, 2]])
+    sb = pd.DataFrame([[2.0, 1, 3], [1, 2, 3]])
+    rho = (sa.where(sb.notna()).rank(axis=1)
+           .corrwith(sb.where(sa.notna()).rank(axis=1), axis=1))
+    assert abs(rho.iloc[0] - 0.5) < 1e-12 and abs(rho.iloc[1] + 0.5) < 1e-12, rho
+
     print('selfcheck OK')
 
 

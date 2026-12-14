@@ -98,14 +98,17 @@ def main(spec_path: str):
             continue
         ns0 = {'close': close, 'pd': pd, 'np': np, **load_factors(e['spec'])}
         sig0 = eval(s0, ns0)
-        rho = float(signal.corrwith(sig0, axis=1, method='spearman').abs().mean())
+        # pairwise-complete rank + pearson = spearman，不依赖 scipy（保持 pandas/numpy only）
+        rho = float(signal.where(sig0.notna()).rank(axis=1)
+                    .corrwith(sig0.where(signal.notna()).rank(axis=1), axis=1).abs().mean())
         assert rho <= 0.99, (f'dedup rejected: |spearman|={rho:.3f}>0.99 '
                              f'vs round {e["round"]}')
 
     # IC vs forward 20d return (pearson=ic, spearman=rank_ic), daily mean
     warmup = int(spec.get('warmup', 80))
     fwd = close.pct_change(20).shift(-20)
-    ic_s = signal.corrwith(fwd, axis=1, method='spearman').dropna().iloc[warmup:]
+    ic_s = (signal.where(fwd.notna()).rank(axis=1)
+            .corrwith(fwd.where(signal.notna()).rank(axis=1), axis=1).dropna().iloc[warmup:])
     ic_p = signal.corrwith(fwd, axis=1, method='pearson').dropna().iloc[warmup:]
     metrics = {
         'ic': float(ic_p.mean()), 'icir': float(ic_p.mean() / ic_p.std()),
