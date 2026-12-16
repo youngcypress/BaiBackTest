@@ -68,6 +68,7 @@
 - **回测引擎**：D/W/M 调仓、top-N 横截面选股、等权 buy-and-hold 日频净值、单边换手成本
 - **风险指标**：年化收益/波动/夏普/最大回撤/卡玛 + 5 窗口收益表（近1月/近3月/今年以来/近1年/成立以来）
 - **模拟盘账本**：目标权重 → 收盘成交 → 盯市 → 落盘，可断点续跑
+- **文献检索**：`mining/lit_search.py` 免费论文（arXiv/OpenAlex）/ 研报（东财）/ 公众号（搜狗+直读），纯标准库，喂假设生成
 
 ## 安装
 
@@ -107,6 +108,45 @@ print(risk_return_table(res.nav, bench))
 
 完整可运行示例见 `examples/momentum_demo.py`（纯合成数据，无需任何文件）。
 
+## 案例
+
+### 案例 1：动量轮动回测（回测引擎端到端）
+
+`python examples/momentum_demo.py`——合成数据、固定种子、可复现：20 日动量信号、月调仓、前 10%、单边 5bps 成本。结果：**年化 9.4% / 波动 10.1% / 夏普 0.94 / 最大回撤 −17.7% / 卡玛 0.53**，36 次调仓；同一套目标权重顺进 `PaperBook` 模拟盘（成交 6 笔、单笔换手 0.74%、账本 12 行落盘）。读数前先看上文《关键口径与执行假设》——夏普是 CAGR/vol 口径，等权基准必须用收益净值。
+
+### 案例 2：AI 挖掘循环跑一轮（假设 → 回测 → 反馈）
+
+`mining/` 目录把"提出假设 → 实现 → 回测 → 反馈 → 落盘"五步固化成可审计协议（详见 [mining/README.md](mining/README.md)）：
+
+1. **Propose**：复制 `mining/rounds/_template.json`，写入结构化假设（如"60 日低波动，月调仓，避开池内高相关信号"）+ `spec.paths` 数据路径；
+2. **Implement**：按信号纪律写 `signal`（date×code 打分，只用 ≤ 调仓日已公开信息）；
+3. **Run**：`python mining/run_round.py rounds/round_1.json`——IC、回测、composite 评分、池内去重断言一条命令跑完；
+4. **Feedback**：与池内 SOTA 对比，**年化提升即入池**，失败也记一条负反馈（不静默丢轮）；
+5. **Record**：自动追加 `candidate_pool.json`（只增不删）。
+
+参考战绩（10 轮、预算 12、连续 2 负即停）：SOTA 年化 **14.0% → 17.1%（+3.1pp，全部来自单变量受控对照）**，沉淀 3 条口径级知识。**入池 ≠ 上线**：发布前须完整研究报告 + 人工审批。
+
+### 案例 3：文献检索喂假设（lit_search）
+
+挖掘循环 Propose 前的免费调研，纯标准库、零第三方依赖，三个免费源 + 文章直读：
+
+```bash
+python mining/lit_search.py papers "limit up momentum China A-share" -n 3  # arXiv(q-fin)+OpenAlex 论文
+python mining/lit_search.py reports "红利 动量" -n 5 --qtype 2              # 东财策略/宏观研报，标题关键词过滤
+python mining/lit_search.py reports --stock 600519 -n 5                    # 个股研报（自动切 qType=0）
+python mining/lit_search.py wechat "量化因子" -n 3 --full                   # 公众号搜索（搜狗，需 wechat-toolkit）
+python mining/lit_search.py read "https://mp.weixin.qq.com/s/..."           # 直读公众号文章（最稳）
+```
+
+实测样例（2026-12-16）：
+
+- `papers "limit up momentum China A-share"` → 3 篇 q-fin 论文（金融网络动量、截面动量迁移排序、Hurst 指数动量择时）；默认限定 `cat:q-fin.*` 防止 momentum/limit 命中天体物理同词异义文献；OpenAlex 共享额度偶发 429，自动降级只用 arXiv；
+- `reports "红利 动量"` → 近 180 天扫描 300 篇策略研报命中 4 篇，附详情页 + PDF 链接（东财接口免 key）；
+- `read` 公众号 → 12.9k 字全文稳定抽出（无需登录）。
+
+搜狗公众号搜索常限流返回 0——此时降级为 `read <URL>` 直读；所有检索支持 `--json`，结果直接喂给 agent 的 `concise_knowledge`，来源 URL 写进 spec 留痕。
+
+
 ## 架构
 
 ```
@@ -116,6 +156,11 @@ strategy_kit/
 ├── backtest.py  BacktestSpec → run_backtest → BacktestResult(nav/picks/turnover/n_picks)
 ├── metrics.py   risk_metrics / window_returns / risk_return_table（年化 ×252）
 └── paper.py     PaperBook: create → set_target → rebalance → mark → report
+
+mining/          AI 挖掘循环（协议 + 执行器，可选，不依赖引擎内部）
+├── run_round.py   五步循环执行器：回测 + 池去重 + composite 评分 + 落盘
+├── lit_search.py  免费文献检索：论文(arXiv/OpenAlex) / 研报(东财) / 公众号(搜狗+直读)
+└── rounds/        每轮假设 spec（round_N.json，模板 _template.json）
 ```
 
 数据流：`data.load()` 产出宽矩阵 → 你计算 `signal`（框架不绑定任何因子逻辑）→ `run_backtest` → `metrics` 出表 → `PaperBook` 把同一套目标权重带进模拟。
@@ -176,7 +221,7 @@ strategy-kit 刻意**不含 LLM、不含策略逻辑**。你的 agent（或你�
 典型接线：
 
 1. **信号来源**：你的因子库输出、ML 模型横截面预测、手写规则——或 agent 运行时生成的代码。
-2. **建议的研究循环**（我们内部跑的模式）：*提出结构化假设 → 实现信号 → 回测 → 对照当前最优候选生成反馈（如年化收益改善才准入池）→ 记录结果*；失败运行留作负反馈，与已有候选横截面相关性 >0.99 的信号去重。
+2. **建议的研究循环**（我们内部跑的模式）：*先用 `lit_search` 调研论文/研报/公众号喂假设 → 提出结构化假设 → 实现信号 → 回测 → 对照当前最优候选生成反馈（如年化收益改善才准入池）→ 记录结果*；失败运行留作负反馈，与已有候选横截面相关性 >0.99 的信号去重。
 3. **集成示例**：
    - **Claude Code / 任意编码 agent**：把本 README + 你的数据路径给它，它写信号代码并调 `run_backtest`——整轮循环在 agent 会话内完成。
    - **自建 LLM 流水线**：编排器按假设产出信号函数，跑上面的循环，候选存 JSON/CSV 台账。
