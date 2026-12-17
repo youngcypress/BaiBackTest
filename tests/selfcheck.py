@@ -104,6 +104,19 @@ def main():
            .corrwith(sb.where(sa.notna()).rank(axis=1), axis=1))
     assert abs(rho.iloc[0] - 0.5) < 1e-12 and abs(rho.iloc[1] + 0.5) < 1e-12, rho
 
+    # 8) factors 流水线：去极值把截面极值拉回、rankpct 落 [0,1]、t1 后移一天
+    from strategy_kit import preprocess, standardize, t1_effective, winsorize
+    x = pd.DataFrame({'A': [1.0, 1000.0], 'B': [2.0, 3.0], 'C': [3.0, 4.0]},
+                     index=pd.to_datetime(['2024-01-02', '2024-01-03']))
+    w = winsorize(x, method='mad')
+    assert w.loc['2024-01-03', 'A'] < 100, w  # 1000 被 MAD 拉回
+    r = standardize(x, 'rankpct')
+    assert r.min().min() > 0 and r.max().max() <= 1
+    shifted = t1_effective(x)
+    assert pd.isna(shifted.iloc[0, 0]) and shifted.iloc[1, 0] == 1.0
+    p = preprocess(x, method=None, out='zscore')
+    assert np.isfinite(p.values).all()
+
     print('selfcheck OK')
 
 
