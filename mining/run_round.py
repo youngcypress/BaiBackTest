@@ -30,6 +30,11 @@ def load_spec(path: str) -> dict:
         spec = json.load(f)
     missing = [k for k in REQUIRED if k not in spec]
     assert not missing, f'spec missing fields: {missing}'
+    # 假设三源强制：literature 至少一条（论文/研报URL、ledger:<因子名>、
+    # theory:<代表人物/理论>）——防退化成纯参数调优（2026-12-17 协议升级）
+    lit = spec.get('literature') or []
+    assert lit, ('spec.literature required: >=1 of paper/report URL | '
+                 'ledger:<factor> | theory:<name> —— 假设必须有外部证据源')
     paths = spec.get('paths') or {}
     missing = [k for k in ('pool_csv', 'bench_csv') if k not in paths]
     if 'close_db' not in paths and 'close_csv' not in paths:
