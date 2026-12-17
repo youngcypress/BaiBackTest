@@ -31,15 +31,22 @@ def load_spec(path: str) -> dict:
     missing = [k for k in REQUIRED if k not in spec]
     assert not missing, f'spec missing fields: {missing}'
     paths = spec.get('paths') or {}
-    missing = [k for k in ('close_db', 'pool_csv', 'bench_csv') if k not in paths]
+    missing = [k for k in ('pool_csv', 'bench_csv') if k not in paths]
+    if 'close_db' not in paths and 'close_csv' not in paths:
+        missing.append('close_db|close_csv')
     assert not missing, f'spec.paths missing: {missing}'
     return spec
 
 
 def load_data(spec: dict):
-    """paths.close_db / pool_csv / bench_csv → close(池内), bench(基准Series)。"""
+    """paths.close_db(或 close_csv) / pool_csv / bench_csv → close(池内), bench。"""
     p = spec['paths']
-    close = stock_daily(p['close_db']).load(start='20090601')
+    if p.get('close_csv'):   # csv 宽表：index=trade_date YYYYMMDD, columns=代码
+        close = pd.read_csv(p['close_csv'], index_col=0, low_memory=False)
+        close.index = pd.to_datetime(close.index.astype(str), format='%Y%m%d')
+        close = close.sort_index()
+    else:
+        close = stock_daily(p['close_db']).load(start='20090601')
     codes = set(stock_pool(p['pool_csv']))
     close = close[[c for c in close.columns if c in codes]]
     usecols = ['date', spec.get('bench_col', '000985.CSI')]
@@ -101,8 +108,13 @@ def main(spec_path: str):
         # pairwise-complete rank + pearson = spearman，不依赖 scipy（保持 pandas/numpy only）
         rho = float(signal.where(sig0.notna()).rank(axis=1)
                     .corrwith(sig0.where(signal.notna()).rank(axis=1), axis=1).abs().mean())
-        assert rho <= 0.99, (f'dedup rejected: |spearman|={rho:.3f}>0.99 '
-                             f'vs round {e["round"]}')
+        # 可选集 Jaccard：门槛/掩码变化是实质变化（同一公式在不同可选集上
+        # 是不同策略），仅当"信号值高度相关 且 可选集几乎相同"才判重复
+        m1, m2 = signal.notna(), sig0.notna()
+        jac = float((m1 & m2).sum().sum()) / max(float((m1 | m2).sum().sum()), 1.0)
+        assert not (rho > 0.99 and jac >= 0.99), (
+            f'dedup rejected: |spearman|={rho:.3f}>0.99 & jaccard={jac:.3f}>=0.99 '
+            f'vs round {e["round"]}')
 
     # IC vs forward 20d return (pearson=ic, spearman=rank_ic), daily mean
     warmup = int(spec.get('warmup', 80))
