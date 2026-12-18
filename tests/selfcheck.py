@@ -127,8 +127,50 @@ def main():
     es = event_study(sig, big, hold=1, step=1)
     assert es['n'] == 1 and abs(es['mean'] - 0.10) < 1e-9, es
 
+    # 10) 展示层自查器：故意错位必须被抓出
+    from tests.selfcheck import check_report_table
+    demo = ('<table><tr><th>策略</th><th>夏普</th><th>回撤</th></tr>'
+            '<tr><td>A</td><td>0.83</td><td>-24.9%</td></tr></table>')
+    assert check_report_table(demo, [['A', '0.83', '-24.9%']],
+                              ['策略', '夏普', '回撤']) == []
+    assert check_report_table(demo, [['A', '-24.9%', '0.83']],
+                              ['策略', '夏普', '回撤']) != []
+
     print('selfcheck OK')
 
 
 if __name__ == '__main__':
     main()
+
+
+def check_report_table(html_or_text, expected_rows, expected_cols):
+    """展示层自查器：把渲染出的表格与结果 DataFrame 逐格比对。
+
+    用法（在生成报告后调用）：
+        check_report_table(html, rows=[['策略A','+10.0%'], ...],
+                           expected_cols=['策略', '收益'])
+    返回 [(行号, 列名, 实际, 期望)] 的不一致清单；空列表 = 全对。
+    经验：展示层 bug（列错位/手写数字过期/符号矛盾）靠人工看极难发现，
+    本项目两次事故（夏普回撤对调、KPI与表格不同源）都是它抓出来的。
+    """
+    import re
+    bad = []
+    trs = re.findall(r'<tr[^>]*>(.*?)</tr>', html_or_text, re.S)
+    cells = []
+    for tr in trs:
+        vals = [re.sub(r'<[^>]+>', '', v).strip()
+                for v in re.findall(r'<t[dh][^>]*>(.*?)</t[dh]>', tr, re.S)]
+        if vals:
+            cells.append(vals)
+    # 与期望逐格比对：只保留首格命中期望首列的行（自然跳过表头行）
+    exp = [list(map(str, r)) for r in expected_rows]
+    first_cols = {e[0] for e in exp}
+    data = [c for c in cells if c and c[0] in first_cols]
+    for i, (row, e) in enumerate(zip(data, exp)):
+        for j, (a, b) in enumerate(zip(row, e)):
+            if a != b:
+                bad.append((i, expected_cols[j] if j < len(expected_cols)
+                            else f'col{j}', a, b))
+    if len(data) != len(exp):
+        bad.append((-1, '行数', len(data), len(exp)))
+    return bad
