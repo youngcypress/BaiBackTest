@@ -99,8 +99,12 @@ def event_study(signal, close, hold=45, stop=None, step=1):
     对照"止损取舍定理"（mining/README）：胜率≥40%且盈亏比≥1.5 的信号
     止损毁期望须固定持有；胜率~33% 的信号止损是保护必须带。
     """
+    # 列对齐防御：signal 可能来自更宽的宇宙（如含无行情股），裁剪到 close 宇宙
+    if hasattr(signal, 'columns') and hasattr(close, 'columns'):
+        signal = signal.reindex(columns=close.columns)
     cv = close.values if hasattr(close, 'values') else close
-    rows = np.where(np.asarray(signal, dtype=bool))
+    rows = np.where(np.asarray(signal.fillna(False) if hasattr(signal, 'fillna')
+                               else signal, dtype=bool))
     rets = []
     for k in range(0, len(rows[0]), step):
         ti, ci = rows[0][k], rows[1][k]
