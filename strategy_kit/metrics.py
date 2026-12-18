@@ -86,3 +86,53 @@ def risk_return_table(strat_nav, bench_nav, windows=None) -> dict:
              'values': [_seg6(b.loc[_window_idx(b.index, w)])[i] for w in windows]},
         ]})
     return {'windows': windows, 'rows': rows}
+
+
+def event_study(signal, close, hold=45, stop=None, step=1):
+    """信号事件研究：测单笔收益分布，为离场纪律提供依据（先质量后纪律）。
+
+    signal: date×code bool 宽表（入场触发日）；close: date×code 复权价。
+    hold: 最大持有交易日；stop: 峰值回撤止损（None=固定持有）。
+    step: 抽样步长（1=全量，7=抽样加速，结果近似）。
+
+    返回 dict：n/胜率/平均收益/盈利均值/亏损均值/盈亏比——
+    对照"止损取舍定理"（mining/README）：胜率≥40%且盈亏比≥1.5 的信号
+    止损毁期望须固定持有；胜率~33% 的信号止损是保护必须带。
+    """
+    cv = close.values if hasattr(close, 'values') else close
+    rows = np.where(np.asarray(signal, dtype=bool))
+    rets = []
+    for k in range(0, len(rows[0]), step):
+        ti, ci = rows[0][k], rows[1][k]
+        if ti + 1 >= len(cv):
+            continue
+        px0 = cv[ti + 1, ci]                    # T+1 入场
+        if not np.isfinite(px0) or px0 <= 0:
+            continue
+        peak, r = px0, None
+        for h in range(1, hold + 1):
+            j = ti + 1 + h
+            if j >= len(cv):
+                break
+            p = cv[j, ci]
+            if not np.isfinite(p):
+                continue
+            peak = max(peak, p)
+            hit = stop is not None and p / peak - 1 <= -stop
+            if hit or h == hold:
+                r = p / px0 - 1
+                break
+        if r is not None:
+            rets.append(r)
+    s = pd.Series(rets, dtype=float)
+    if s.empty:
+        return {'n': 0, 'win_rate': None, 'mean': None,
+                'win_mean': None, 'loss_mean': None, 'payoff': None}
+    win = s[s > 0]
+    loss = s[s <= 0]
+    wl = win.mean() if len(win) else 0.0
+    ll = loss.mean() if len(loss) else -1e-9
+    return {'n': int(len(s)), 'win_rate': float((s > 0).mean()),
+            'mean': float(s.mean()), 'win_mean': float(wl),
+            'loss_mean': float(ll),
+            'payoff': float(abs(wl / ll)) if ll != 0 else None}

@@ -117,6 +117,16 @@ def main():
     p = preprocess(x, method=None, out='zscore')
     assert np.isfinite(p.values).all()
 
+    # 9) event_study：固定持有单笔收益与手工一致
+    from strategy_kit import event_study
+    sig = pd.DataFrame([[False, False], [True, False], [False, False],
+                        [False, False]],
+                       index=close.index[:4], columns=close.columns[:2])
+    big = close.iloc[:4, :2].copy()
+    big.iloc[3, 0] = big.iloc[2, 0] * 1.10       # 入场(t+1)后第1日+10%
+    es = event_study(sig, big, hold=1, step=1)
+    assert es['n'] == 1 and abs(es['mean'] - 0.10) < 1e-9, es
+
     print('selfcheck OK')
 
 
