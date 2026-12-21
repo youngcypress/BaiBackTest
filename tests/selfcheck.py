@@ -211,6 +211,13 @@ def main():
     assert list(panel.columns)[:4] == ['name', 'verdict', 'role', 'best_h']
     assert panel.iloc[0]['name'] == 'good' and panel.iloc[0]['verdict'] == '通过'
 
+    # 14) W 调仓跨年周不乱序（2010-01-01 属 ISO 2009-W53，曾因用自然年拼周号倒序）
+    idx_w = pd.bdate_range('2009-12-28', '2010-01-15')
+    px_w = pd.DataFrame(1.0, index=idx_w, columns=['A'])
+    res_w = run_backtest(px_w, px_w * 1.0, BacktestSpec(rebalance='W', top_n=1))
+    reb_w = list(res_w.picks)
+    assert reb_w == sorted(reb_w) and len(reb_w) == 3, reb_w
+
     print('selfcheck OK')
 
 

@@ -40,7 +40,7 @@ def _reb_dates(idx: pd.DatetimeIndex, freq: str) -> pd.DatetimeIndex:
     s = pd.Series(idx, index=idx)
     if freq == 'W':
         iso = idx.isocalendar()
-        keys = idx.year * 100 + iso.week.values  # 跨年周不串
+        keys = iso.year.values * 100 + iso.week.values  # ISO年：用自然年会让跨年周(如2010-01-01属ISO 2009-W53)倒序
     elif freq == 'M':
         keys = idx.to_period('M')
     else:
