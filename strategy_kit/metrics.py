@@ -1,4 +1,7 @@
 """风险收益指标：年化口径统一 periods_per_year=252。"""
+import math
+from statistics import NormalDist
+
 import numpy as np
 import pandas as pd
 
@@ -86,6 +89,62 @@ def risk_return_table(strat_nav, bench_nav, windows=None) -> dict:
              'values': [_seg6(b.loc[_window_idx(b.index, w)])[i] for w in windows]},
         ]})
     return {'windows': windows, 'rows': rows}
+
+
+def sharpe_significance(nav, n_trials: int = 1, trial_sharpes=None,
+                        periods_per_year: int = 252) -> dict:
+    """夏普的统计显著性：PSR（概率夏普）+ DSR（通缩夏普）。
+
+    借鉴 QuantConnect LEAN / Bailey & López de Prado：挑"最好的一次回测"必然虚高，
+    多重检验必须扣掉。DSR 把基准夏普按试验次数 N 上调后再算 PSR：
+      SR0 = sqrt(V[SR]) · [(1-γ)Φ⁻¹(1-1/N) + γΦ⁻¹(1-1/(N·e))]，γ=0.5772(Euler)
+      PSR(SR*) = Φ( (SR-SR*)·sqrt(n-1) / sqrt(1 - γ3·SR + (γ4-1)/4·SR²) )
+    SR 用**单期（日）**夏普；γ3=偏度，γ4=峰度（正态=3）。
+
+    n_trials: 累计尝试过的候选数（mining 池里的轮数）。
+    trial_sharpes: 各候选的**日频**夏普列表 → V 用样本方差；不给则用 PSR 方差估计。
+                  注意单位：传年化夏普须先 ÷ sqrt(252) 再传（两者差 15.9 倍，
+                  V 被放大 252 倍会让 DSR 门槛失真）。
+    返回 {'sharpe_ann', 'sr0_ann', 'psr', 'dsr', 'n_trials'}；数据不足时全 None。
+    """
+    ret = pd.Series(nav, dtype=float).pct_change().dropna()
+    n = len(ret)
+    out = {'sharpe_ann': None, 'sr0_ann': None, 'psr': None, 'dsr': None,
+           'n_trials': int(n_trials)}
+    if n < 3:
+        return out
+    sd = float(ret.std(ddof=1))
+    if sd <= 0:
+        return out
+    sr = float(ret.mean() / sd)                      # 单期夏普
+    g3 = float(ret.skew())
+    g4 = float(ret.kurt() + 3.0)                     # pandas kurt 是超额峰度
+    den = 1.0 - g3 * sr + (g4 - 1.0) / 4.0 * sr * sr
+    if den <= 0:
+        return out
+
+    def psr(sr_star):
+        z = (sr - sr_star) * math.sqrt(n - 1) / math.sqrt(den)
+        return float(NormalDist().cdf(z))
+
+    # 夏普估计量的方差：给了候选夏普就用样本方差，否则用 PSR 方差近似
+    if trial_sharpes is not None and len(trial_sharpes) > 1:
+        v = float(np.var(np.asarray(trial_sharpes, dtype=float), ddof=1))
+    else:
+        v = den / (n - 1)
+    n_t = max(int(n_trials), 1)
+    if n_t > 1 and v > 0:
+        gamma = 0.5772156649
+        nd = NormalDist()
+        sr0 = math.sqrt(v) * ((1 - gamma) * nd.inv_cdf(1 - 1 / n_t)
+                              + gamma * nd.inv_cdf(1 - 1 / (n_t * math.e)))
+    else:
+        sr0 = 0.0
+
+    ann = math.sqrt(periods_per_year)
+    out.update({'sharpe_ann': sr * ann, 'sr0_ann': sr0 * ann,
+                'psr': psr(0.0), 'dsr': psr(sr0)})
+    return out
 
 
 def event_study(signal, close, hold=45, stop=None, step=1):

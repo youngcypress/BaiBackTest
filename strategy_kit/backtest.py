@@ -2,11 +2,12 @@
 
 - 调仓频率 D（每日）/ W（每周最后交易日）/ M（每月最后交易日）
 - 权重仅 equal（YAGNI：其他权重方案等真有需求再加）
-- 净值：调仓间每股 buy-and-hold，组合 = 持仓内增长曲线均值
+- 总仓位可由 exposure 控制（0~1，其余留现金），不传=满仓
+- 净值：调仓间每股 buy-and-hold，组合 = 仓位×持仓增长均值 + (1-仓位)×现金
 - 成本：cost_bps × 单边换手，在调仓日从净值扣除
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ class BacktestSpec:
     top_n: object = 0.1       # int=固定只数；float(0,1]=比例（ceil 取整）
     weight: str = 'equal'     # 仅支持 equal
     cost_bps: float = 0.0     # 单边调仓成本(bps)
+    exposure: object = 1.0    # 总仓位 0~1（其余现金）；float 或 date→仓位 Series
 
 
 @dataclass
@@ -28,6 +30,7 @@ class BacktestResult:
     turnover: pd.Series       # 每次调仓换手率 sum|Δw|/2
     n_picks: pd.Series
     benchmark: pd.Series | None = None  # 归一到同起点的基准净值（可选）
+    exposure: pd.Series | None = None   # 每次调仓时的总仓位（可选）
 
 
 def _reb_dates(idx: pd.DatetimeIndex, freq: str) -> pd.DatetimeIndex:
@@ -58,11 +61,23 @@ def _norm_bench(bench, index: pd.DatetimeIndex) -> pd.Series:
     return b / b.iloc[0]
 
 
+def _exposure_at(exp, t) -> float:
+    """总仓位：float 原样返回；Series 取 ≤t 的最后一个值（无则满仓）。"""
+    if not hasattr(exp, 'index'):
+        return min(max(float(exp), 0.0), 1.0)
+    s = exp.sort_index().loc[:t]
+    if s.empty or pd.isna(s.iloc[-1]):
+        return 1.0
+    return min(max(float(s.iloc[-1]), 0.0), 1.0)
+
+
 def run_backtest(close, signal, spec, benchmark=None,
                  start=None, end=None) -> BacktestResult:
     """close: date×code 复权价；signal: date×code 打分(NaN=不可选)。
 
     每个调仓日 t 用 signal 截面(非NaN)降序取 top_n，等权建仓持有到下一调仓日。
+    spec.exposure 控制总仓位（0~1，其余留现金）：float 固定，或 date→仓位 Series
+    （如择时模型输出；每个调仓日取 ≤t 的最后一个值）。
     """
     if spec.weight != 'equal':
         raise ValueError('only weight="equal" is supported')
@@ -85,7 +100,7 @@ def run_backtest(close, signal, spec, benchmark=None,
         raise ValueError('not enough trading days after slicing')
 
     # 候选调仓日中只保留 signal 截面有可选标的的日子
-    reb, picks, turns, ns = [], [], [], []
+    reb, picks, turns, ns, exps = [], [], [], [], []
     prev_w: dict[str, float] = {}
     for t in _reb_dates(close.index, spec.rebalance):
         row = signal.loc[t].dropna()
@@ -95,14 +110,17 @@ def run_backtest(close, signal, spec, benchmark=None,
              else math.ceil(len(row) * float(spec.top_n)))
         k = max(1, min(k, len(row)))
         ch = row.sort_values(ascending=False).index[:k].tolist()
-        w = {c: 1.0 / k for c in ch}
-        # 单边换手（首仓从 0 起算）
+        exp = _exposure_at(spec.exposure, t)
+        w = {c: exp / k for c in ch}
+        w['__cash__'] = 1.0 - exp        # 现金也计入换手（降仓=卖出）
+        # 单边换手（首仓从 0 起算）；sorted 保浮点求和顺序确定（见 README 踩坑 1）
         to = sum(abs(w.get(c, 0.0) - prev_w.get(c, 0.0))
-                 for c in set(w) | set(prev_w)) / 2
+                 for c in sorted(set(w) | set(prev_w))) / 2
         reb.append(t)
         picks.append(ch)
         turns.append(to)
         ns.append(k)
+        exps.append(exp)
         prev_w = w
 
     if not reb:
@@ -110,6 +128,7 @@ def run_backtest(close, signal, spec, benchmark=None,
     reb = pd.DatetimeIndex(reb)
 
     # 净值：首调仓日前空仓(nav=1)；调仓间 buy-and-hold 等权；调仓日扣成本
+    # 仓位 <1 的部分为现金（收益 0）：v = 仓位×持仓增长均值 + (1-仓位)
     px = close.ffill()
     nav = pd.Series(1.0, index=close.index, dtype=float)
     base = 1.0
@@ -118,7 +137,8 @@ def run_backtest(close, signal, spec, benchmark=None,
         seg = px.loc[t:bounds[i + 1]].reindex(columns=picks[i])
         growth = seg.div(seg.iloc[0], axis=1)
         cost = 1.0 - turns[i] * spec.cost_bps / 1e4
-        v = base * cost * growth.mean(axis=1)
+        e = exps[i]
+        v = base * cost * (e * growth.mean(axis=1) + (1.0 - e))
         if i:
             v = v.iloc[1:]          # 与上段末点重复，去重
             if v.empty:             # 末日即调仓日：持仓 0 天，跳过
@@ -128,6 +148,8 @@ def run_backtest(close, signal, spec, benchmark=None,
 
     turnover = pd.Series(turns, index=reb, name='turnover')
     n_picks = pd.Series(ns, index=reb, name='n_picks')
+    exposure = pd.Series(exps, index=reb, name='exposure')
     bench = _norm_bench(benchmark, close.index) if benchmark is not None else None
     return BacktestResult(nav=nav, dates=close.index, picks=dict(zip(reb, picks)),
-                          turnover=turnover, n_picks=n_picks, benchmark=bench)
+                          turnover=turnover, n_picks=n_picks, benchmark=bench,
+                          exposure=exposure)

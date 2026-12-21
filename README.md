@@ -52,11 +52,12 @@
 
 阅读回测结果前请先读这一节，全部口径集中在此：
 
-- **净值**：调仓日收盘成交；调仓间每股 buy-and-hold；组合 = 持仓内增长曲线均值；首个信号前 nav=1。
+- **净值**：调仓日收盘成交；调仓间每股 buy-and-hold；组合 = `仓位 × 持仓增长均值 + (1−仓位) × 1`（现金零收益）；首个信号前 nav=1。
 - **成本**：`cost_bps × 单边换手`，在调仓日从净值扣除；首仓换手从 0 起算记 0.5（`Σ|Δw|/2` 惯例）。
 - **夏普**：**CAGR / 年化波动（rf=0）**，非常规的 `日均收益×252/波动` 口径；短窗口下两者可差数倍，对外报告请注明口径。
 - **卡玛**：`CAGR / |最大回撤|`；窗口内无回撤（maxdd=0）时返回 `None`（不返回 inf，避免 JSON 序列化炸前端）。
 - **年化**：统一 `periods_per_year=252`。
+- **总仓位**：`BacktestSpec.exposure`（0~1，默认 1=满仓）。float 固定仓位，或 `date→仓位` 的 Series（择时模型输出，每个调仓日取 ≤ 该日最后一个值）。降仓=卖出，**计入换手成本**。
 - **执行假设（未建模）**：按调仓日收盘价全额成交；**不模拟涨跌停无法成交、停牌、T+1、一字板、滑点、卖出印花税**。回测结果≠实盘可复现，勿直接用于实盘决策。
 - **基准口径陷阱**：等权基准必须用收益净值 `(1 + close.pct_change().mean(axis=1)).cumprod()`；`close.mean(axis=1)` 是价格均值（高价股主导、不复利），不是组合净值，足以颠覆超额收益结论。
 - **复权口径**：`close` 建议用**后复权价**——前复权以最新价为锚，每次分红改写整条历史（不可复现），且除权日附近会产超涨跌停的虚假跳变污染动量信号。
@@ -89,14 +90,67 @@
 2. **前视三雷**——财报因子公告日生效、行业分类用当期回溯（PIT）、信号 reindex 到价格日历丢月末标签（`run_backtest` 已内置修复）。
 3. **中性化顺序**——先去极值再回归（否则极端值拉偏系数）；行业中性哑变量当日成分，市值用对数市值。
 
+## 时序信号体检参考（timing）
+
+`strategy_kit.timing` 用于**择时 / 市场状态类指标**的预测力体检——与上面的横截面因子框架互补
+（横截面：多资产某日截面；时序：一条指标序列 vs 一个基准）。不做回测，只回答：
+**这个指标值不值得信、该怎么用**。
+
+```python
+from strategy_kit import TimingSpec, evaluate_timing_signal, evaluate_timing_panel
+
+r = evaluate_timing_signal(indicator, bench_close, bench_alt_close=alt_close)
+r.verdict        # 通过 / 弱 / 不通过 / 历史不足 / 样本不足
+r.best_h         # 最佳前瞻期（同等级取更短周期）
+r.role           # 前瞻·单调 / 极值反转 / 极值同向 / 单端门槛 / 弱前瞻 / 状态同步
+r.per_horizon[20]['ic_full'], r.failed_gates
+
+# 批量：{指标名: Series} → 汇总 DataFrame（按 verdict、|IC| 排序）
+df = evaluate_timing_panel({'ind1': s1, 'ind2': s2}, bench_close, alt_close)
+```
+
+核心口径（全部防前视）：
+
+- 指标先转**滚动分位** `rolling(250, min_periods=120).rank(pct=True)`，IC 也在这个分位口径上算。
+  原始值含趋势会被污染（实测：收益一致性原始值 IC +0.112 → 分位口径 -0.006）。
+- 未来收益 `f = bench.shift(-h) / bench - 1`，默认 `horizons=(5, 20, 60, 120)` 交易日。
+- `IC = Spearman(分位, 未来收益)`，每个前瞻期独立判。
+
+判定「通过」的门槛（全部满足，详见 `timing.py` docstring）：
+
+| 门槛 | 为什么 |
+|------|--------|
+| 独立样本 `n//h ≥ 30` | 前瞻期重叠：690 行跑 120 日只有 5 个独立点，IC 会虚高到 -0.57 |
+| 跨度 ≥ 3 年 | 2 个年份的「同号率 100%」没有统计意义 |
+| `\|IC\| ≥ 0.05` | 效应量下限 |
+| 滚动同号占比 ≥ 70%（500 日窗 / 20 步长） | 方向稳不稳（比逐年同号更平滑） |
+| 近 2 年滚动 IC 不与全样本反号 | 现在还灵不灵（允许衰减，不允许反转） |
+| 换基准同向且 `\|IC_alt\| ≥ 0.03` | 防「只是大小盘风格」（不给 bench_alt 则跳过） |
+| 置换检验 `p ≤ 0.05` | 非参数显著性（打乱指标 rank 200 次） |
+| 档位单调（或 `\|spearman\| ≥ 0.7`） | 才给「当前分位 → 该档历史胜率」 |
+
+**非线性同样算数**——只测单调会漏掉极值型（如「发行冰点 / 狂热」两端都反转）：
+
+- **极值反转 / 极值同向**：U 型（两端 > 中间）或倒 U 型（两端 < 中间）
+- **单端门槛**：只有最高或最低档显著偏离中间
+- 极值显著性用置换检验 `p_extreme ≤ 0.05`（纯 numpy，不依赖 scipy）
+- 极值型指标同样可判「通过」，但不挂「当前档胜率」，挂「两端档胜率」
+
+两个致命误判，使用时先自查：
+
+1. **短样本 IC 假象**——1.5 年窗口测出 IC 10%+，拉到 16 年变成 0；判定用滚动同号 + 近 2 年，不用单段 IC。
+2. **原始值 vs 分位混口径**——图/报告展示原始值、IC 却按分位算，两边对不上；展示要同步画滚动分位（`ts_percentile`）。
+
 ## 特性
 
 - **日频面板**：sqlite 长表 pivot 成 date×code 宽表（复权价），按 (db, table, columns) 模块级缓存
 - **产品池**：股票池 / 指数成分（PIT 历史快照）/ ETF 池 / 基金池——路径传入
 - **回测引擎**：D/W/M 调仓、top-N 横截面选股、等权 buy-and-hold 日频净值、单边换手成本
 - **风险指标**：年化收益/波动/夏普/最大回撤/卡玛 + 5 窗口收益表（近1月/近3月/今年以来/近1年/成立以来）
+- **夏普显著性**：`sharpe_significance(nav, n_trials=N)` 给出 PSR（概率夏普）与 DSR（通缩夏普，按试验次数上调基准夏普）——多轮挖掘挑最优时防自欺，纯标准库
 - **模拟盘账本**：目标权重 → 收盘成交 → 盯市 → 落盘，可断点续跑
 - **文献检索**：`mining/lit_search.py` 免费论文（arXiv/OpenAlex）/ 研报（东财）/ 公众号（搜狗+直读），纯标准库，喂假设生成
+- **时序信号体检**：`timing.py` 滚动分位 IC + 六道门槛 + 极值反转/门槛型 + 五类定位（前瞻/极值/弱/同步），纯 pandas/numpy
 
 ## 安装
 
@@ -122,7 +176,7 @@ close = stock_daily('data/warehouse.db').load(start='20200101')
 signal = close.pct_change(20)
 
 # 3. 回测：月调仓、前 10%、单边 5bps 成本
-spec = BacktestSpec(rebalance='M', top_n=0.1, cost_bps=5)
+spec = BacktestSpec(rebalance='M', top_n=0.1, cost_bps=5)   # exposure=0.8 可留 20% 现金
 res = run_backtest(close, signal, spec)
 print(res.nav.tail())          # 日频净值
 print(res.picks)               # {调仓日: [代码,...]}
@@ -230,6 +284,7 @@ strategy_kit/
 ├── pool.py      stock_pool / index_members(PIT) / etf_pool / fund_pool
 ├── backtest.py  BacktestSpec → run_backtest → BacktestResult(nav/picks/turnover/n_picks)
 ├── metrics.py   risk_metrics / window_returns / risk_return_table（年化 ×252）
+├── timing.py    时序信号体检：evaluate_timing_signal / evaluate_timing_panel（滚动分位 IC + 门槛 + 极值）
 └── paper.py     PaperBook: create → set_target → rebalance → mark → report
 
 mining/          AI 挖掘循环（协议 + 执行器，可选，不依赖引擎内部）
@@ -257,7 +312,7 @@ mining/          AI 挖掘循环（协议 + 执行器，可选，不依赖引擎
 | `close` | `pd.DataFrame` | index = 交易日 `DatetimeIndex`；columns = 证券代码；值 = **复权**收盘价（前复权或后复权，但须一致）；按日期升序 |
 | `signal` | `pd.DataFrame` | 与 `close` 同 index/columns 形状；值 = 打分，**越大越优先**（引擎取 top `top_n`）；`NaN` = 当日不可选 |
 | `benchmark` | `pd.Series`（可选） | index = 日期，值 = 基准净值（或日收益，框架自动判别）；内部 ffill 对齐 |
-| `spec` | `BacktestSpec` | `rebalance` ∈ `'D'|'W'|'M'`；`top_n` int 或 float(0,1]；`cost_bps` float |
+| `spec` | `BacktestSpec` | `rebalance` ∈ `'D'|'W'|'M'`；`top_n` int 或 float(0,1]；`cost_bps` float；`exposure` float 或 date→仓位 Series（默认 1） |
 
 因为都是普通 DataFrame，你可以从 parquet、csv、API 客户端、数据仓库——任何东西构建。引擎从不打开网络连接。
 

@@ -45,6 +45,43 @@ def main():
                          BacktestSpec(rebalance='M', top_n=0.2, cost_bps=50))
     assert res_c.nav.iloc[-1] < res.nav.iloc[-1]
 
+    # 3b) 仓位 exposure：0=全程现金(nav 恒 1)、0.5 收益介于空仓与满仓之间、
+    #     Series 仓位与等值 float 一致、降仓计入换手（现金也算持仓）
+    res_0 = run_backtest(close, signal,
+                         BacktestSpec(rebalance='M', top_n=0.2, exposure=0.0))
+    assert abs(res_0.nav.iloc[-1] - 1.0) < 1e-12, res_0.nav.iloc[-1]
+    res_h = run_backtest(close, signal,
+                         BacktestSpec(rebalance='M', top_n=0.2, exposure=0.5))
+    lo, hi = sorted([res_0.nav.iloc[-1], res.nav.iloc[-1]])
+    assert lo < res_h.nav.iloc[-1] < hi, (res_0.nav.iloc[-1], res_h.nav.iloc[-1])
+    exp_series = pd.Series(0.5, index=close.index)
+    res_s = run_backtest(close, signal,
+                         BacktestSpec(rebalance='M', top_n=0.2, exposure=exp_series))
+    assert abs(res_s.nav.iloc[-1] - res_h.nav.iloc[-1]) < 1e-12
+    assert (res_s.exposure == 0.5).all()
+    # 降仓计入换手：只买同一只股票(股内换手=0)，仓位 1→0.5 当次换手 = 0.5
+    one = pd.DataFrame(0.0, index=close.index, columns=close.columns)
+    one.iloc[:, 0] = 1.0
+    exp_step = pd.Series(1.0, index=close.index)
+    exp_step.iloc[len(close) // 2:] = 0.5
+    step = run_backtest(close, one, BacktestSpec(
+        rebalance='M', top_n=1, exposure=exp_step))
+    chg = step.turnover[step.turnover > 1e-12]
+    assert len(chg) == 2, step.turnover.head(5)      # 首仓 0.5 + 降仓 0.5
+    assert abs(chg.iloc[1] - 0.5) < 1e-12, chg
+
+    # 3c) sharpe_significance：单调上涨净值 PSR→1；纯噪声高试次数 DSR < PSR
+    from strategy_kit import sharpe_significance
+    up = pd.Series(np.linspace(1, 2, 500))
+    su = sharpe_significance(up)
+    assert su['psr'] > 0.999, su
+    rng0 = np.random.default_rng(3)
+    noise = pd.Series(np.cumprod(1 + rng0.normal(0, 0.01, 1000)))
+    s1 = sharpe_significance(noise, n_trials=1)
+    s20 = sharpe_significance(noise, n_trials=20)
+    assert s1['psr'] is not None and s20['dsr'] <= s1['psr'] + 1e-12
+    assert abs(s20['sr0_ann'] - 0.0) > 0, s20   # 试验次数>1 时基准夏普被上调
+
     # 4) risk_return_table：6 指标 × 2 行 × 5 窗全非空或有限
     #    （卡玛在 maxdd=0 窗口为 None，不得出现 inf——inf 序列化 JSON 会炸前端）
     table = risk_return_table(res.nav,
@@ -135,6 +172,44 @@ def main():
                               ['策略', '夏普', '回撤']) == []
     assert check_report_table(demo, [['A', '-24.9%', '0.83']],
                               ['策略', '夏普', '回撤']) != []
+
+    # 11) timing 时序体检：强前瞻指标 → 通过/前瞻·单调；纯噪声 → 不通过
+    from strategy_kit import TimingSpec, evaluate_timing_panel, evaluate_timing_signal
+    rng = np.random.default_rng(42)
+    dates = pd.bdate_range('2017-01-02', '2025-12-31')
+    n = len(dates)
+    ret = rng.normal(0.0003, 0.012, n)
+    bench = pd.Series(100 * np.cumprod(1 + ret), index=dates)
+    alt = pd.Series(100 * np.cumprod(1 + ret + rng.normal(0, 0.002, n)), index=dates)
+    f5 = bench.shift(-5) / bench - 1
+    ind_good = f5 + rng.normal(0, 0.004, n)
+    ind_noise = pd.Series(rng.normal(0, 1, n), index=dates)
+
+    rg = evaluate_timing_signal(ind_good, bench, alt)
+    assert rg.verdict == '通过' and rg.best_h == 5 and rg.role == '前瞻·单调', rg
+    assert rg.per_horizon[5]['ic_full'] > 0.5
+
+    rn = evaluate_timing_signal(ind_noise, bench, alt)
+    assert rn.verdict != '通过', rn.verdict
+    assert rn.per_horizon[5]['role'] == '状态同步'
+
+    # 12) timing 非线性：U 型极值（两端高中间低）→ 极值反转，即使线性 IC≈0
+    rng2 = np.random.default_rng(11)
+    ind_ext = pd.Series(rng2.normal(0, 1, n), index=dates)
+    rr = np.zeros(n)
+    for t in range(n - 20):
+        rr[t + 20] = 0.005 * (ind_ext.iloc[t] ** 2 - 1) + rng2.normal(0, 0.01)
+    bench2 = pd.Series(100 * np.cumprod(1 + rr), index=dates)
+    alt2 = pd.Series(100 * np.cumprod(1 + rr + rng2.normal(0, 0.002, n)), index=dates)
+    re_ = evaluate_timing_signal(ind_ext, bench2, alt2)
+    assert re_.verdict == '通过' and re_.role == '极值反转' and re_.best_h == 20, re_
+    d20 = re_.per_horizon[20]
+    assert d20['u_shape'] and d20['p_extreme'] <= 0.05, d20
+
+    # 13) timing 批量面板：排序与字段
+    panel = evaluate_timing_panel({'good': ind_good, 'noise': ind_noise}, bench, alt)
+    assert list(panel.columns)[:4] == ['name', 'verdict', 'role', 'best_h']
+    assert panel.iloc[0]['name'] == 'good' and panel.iloc[0]['verdict'] == '通过'
 
     print('selfcheck OK')
 

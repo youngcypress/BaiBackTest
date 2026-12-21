@@ -22,7 +22,7 @@ POOL = os.environ.get('MINING_POOL', os.path.join(HERE, 'candidate_pool.json'))
 
 sys.path.insert(0, os.path.dirname(HERE))
 from strategy_kit import (BacktestSpec, risk_metrics, run_backtest,  # noqa: E402
-                          stock_daily, stock_pool)
+                          sharpe_significance, stock_daily, stock_pool)
 
 
 def load_spec(path: str) -> dict:
@@ -133,7 +133,8 @@ def main(spec_path: str):
     }
 
     bt_spec = BacktestSpec(rebalance=spec['rebalance'], top_n=spec['top_n'],
-                           cost_bps=spec['cost_bps'])
+                           cost_bps=spec['cost_bps'],
+                           exposure=spec.get('exposure', 1.0))
     try:
         res = run_backtest(close, signal, bt_spec, benchmark=bench, start=spec['start'])
         m = risk_metrics(res.nav)
@@ -143,8 +144,20 @@ def main(spec_path: str):
         b = bench.reindex(res.nav.index).ffill()
         ex = res.nav.pct_change().dropna() - b.pct_change().dropna()
         metrics['ir'] = float(ex.mean() / ex.std() * np.sqrt(252)) if ex.std() > 0 else 0.0
+        # 多重检验校正：池内已有 N 轮 = N 次试验，挑最优必然虚高（LEAN DSR 借鉴）
+        # 只用池里已记录的夏普（不含本轮）→ 事前基准，避免用本轮结果给自己定基准
+        # 池里存的是年化夏普，DSR 的 V 要求日频 → 先 ÷ sqrt(252)
+        prev_sh = [e['metrics']['sharpe'] / np.sqrt(252) for e in pool['entries']
+                   if e.get('metrics', {}).get('sharpe') is not None]
+        sig = sharpe_significance(res.nav, n_trials=len(prev_sh) + 1,
+                                  trial_sharpes=prev_sh or None)
+        metrics['psr'] = sig['psr']
+        metrics['dsr'] = sig['dsr']
+        metrics['sr0_ann'] = sig['sr0_ann']
         obs = (f'backtest {res.nav.index[0]:%Y%m%d}~{res.nav.index[-1]:%Y%m%d}, '
-               f'{len(res.picks)} rebalances, final nav {res.nav.iloc[-1]:.3f}')
+               f'{len(res.picks)} rebalances, final nav {res.nav.iloc[-1]:.3f}'
+               + (f', dsr {sig["dsr"]:.3f} (N={sig["n_trials"]})'
+                  if sig['dsr'] is not None else ''))
     except Exception as exc:  # protocol: failures also recorded, never dropped
         entry = {'round': spec['round'], 'date': str(date.today()), 'spec': spec,
                  'metrics': {}, 'feedback': {
@@ -171,9 +184,14 @@ def main(spec_path: str):
         decision = metrics['arr'] > sota['metrics']['arr']  # protocol: higher CAGR wins
         eval_text = (f"vs SOTA(round {sota['round']}): arr {metrics['arr']:.4f} vs "
                      f"{sota['metrics']['arr']:.4f} -> {'replace' if decision else 'keep'}")
+    # DSR 不否决入池（协议仍看 arr），但 DSR<0.5 = 可能是挑出来的运气，须在报告里写明
+    if metrics.get('dsr') is not None and metrics['dsr'] < 0.5:
+        eval_text += f" | WARN: dsr={metrics['dsr']:.3f}<0.5, 多轮挑选下不显著"
     entry = {
         'round': spec['round'], 'date': str(date.today()),
-        'spec': spec, 'metrics': {k: round(v, 6) for k, v in metrics.items()},
+        'spec': spec,
+        'metrics': {k: (round(v, 6) if isinstance(v, (int, float)) else v)
+                    for k, v in metrics.items()},
         'feedback': {'observations': obs, 'evaluation': eval_text,
                      'new_hypothesis': spec.get('next_hypothesis'),
                      'decision': decision, 'acceptable': bool(decision)},
