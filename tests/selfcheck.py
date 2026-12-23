@@ -70,6 +70,21 @@ def main():
     assert len(chg) == 2, step.turnover.head(5)      # 首仓 0.5 + 降仓 0.5
     assert abs(chg.iloc[1] - 0.5) < 1e-12, chg
 
+    # 3d) T+1 成交：信号日 t 选股、t+1 收盘成交——t→t+1 的涨幅不能吃到
+    #     （同收盘成交会吃到，收益翻倍；旧实现此处 final=4.0）
+    two = pd.DataFrame({'A': [1.0, 2.0, 4.0, 4.0], 'B': [1.0, 1.0, 1.0, 1.0]},
+                       index=pd.bdate_range('2023-01-02', periods=4))
+    sig = pd.DataFrame({'A': 1.0, 'B': 0.0}, index=two.index)
+    r_t1 = run_backtest(two, sig, BacktestSpec(rebalance='D', top_n=1))
+    assert abs(r_t1.nav.iloc[-1] - 2.0) < 1e-12, r_t1.nav.tolist()
+
+    # 3e) 成本按证券成交名义双边各收（单边费率）：首仓 1 条腿、全换仓 2 条腿
+    sig2 = pd.DataFrame({'A': [1.0, 0.0, 0.0, 0.0], 'B': [0.0, 1.0, 1.0, 1.0]},
+                        index=two.index)
+    flat = pd.DataFrame(1.0, index=two.index, columns=['A', 'B'])
+    r_c = run_backtest(flat, sig2, BacktestSpec(rebalance='D', top_n=1, cost_bps=100))
+    assert abs(r_c.nav.iloc[-1] - 0.99 * 0.98) < 1e-12, r_c.nav.tolist()
+
     # 3c) sharpe_significance：单调上涨净值 PSR→1；纯噪声高试次数 DSR < PSR
     from strategy_kit import sharpe_significance
     up = pd.Series(np.linspace(1, 2, 500))
@@ -212,7 +227,7 @@ def main():
     assert panel.iloc[0]['name'] == 'good' and panel.iloc[0]['verdict'] == '通过'
 
     # 14) W 调仓跨年周不乱序（2010-01-01 属 ISO 2009-W53，曾因用自然年拼周号倒序）
-    idx_w = pd.bdate_range('2009-12-28', '2010-01-15')
+    idx_w = pd.bdate_range('2009-12-28', '2010-01-18')  # 多给一天：末日信号无 T+1 成交日
     px_w = pd.DataFrame(1.0, index=idx_w, columns=['A'])
     res_w = run_backtest(px_w, px_w * 1.0, BacktestSpec(rebalance='W', top_n=1))
     reb_w = list(res_w.picks)

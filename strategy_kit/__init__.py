@@ -10,7 +10,7 @@ from .pool import etf_pool, fund_pool, index_members, stock_pool
 from .timing import (TimingResult, TimingSpec, evaluate_timing_panel,
                      evaluate_timing_signal)
 
-__version__ = '0.1.0'
+__version__ = '0.2.0'
 
 __all__ = [
     'DailyPanel', 'stock_daily', 'etf_daily', 'fund_nav_daily',
