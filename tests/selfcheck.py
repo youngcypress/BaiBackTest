@@ -83,7 +83,38 @@ def main():
                         index=two.index)
     flat = pd.DataFrame(1.0, index=two.index, columns=['A', 'B'])
     r_c = run_backtest(flat, sig2, BacktestSpec(rebalance='D', top_n=1, cost_bps=100))
-    assert abs(r_c.nav.iloc[-1] - 0.99 * 0.98) < 1e-12, r_c.nav.tolist()
+    # d1 首仓买 1.0 名义 → 扣 1% = 0.99；d2 全换仓卖 1.0 + 买 0.99 → 扣 (1+.99)×1% → 0.9701
+    assert abs(r_c.nav.iloc[1] - 0.99) < 1e-12, r_c.nav.tolist()
+    assert abs(r_c.nav.iloc[2] - 0.9701) < 1e-12, r_c.nav.tolist()
+
+    # 3f) 跌停顺延卖出：T 日调仓要卖但跌停 → 卖不出；次日打开后按次日价卖
+    #     A: 10,10,10,8,6（d3 跌停 d4 续跌）；B: 恒 10；d0/d1 选 A，d2 起选 B
+    px_f = pd.DataFrame({'A': [10.0, 10.0, 10.0, 8.0, 6.0],
+                         'B': [10.0] * 5}, index=pd.bdate_range('2023-01-02', periods=5))
+    sig_ab = pd.DataFrame({'A': [1.0, 1.0, 0.0, 0.0, 0.0],
+                           'B': [0.0, 0.0, 1.0, 1.0, 1.0]}, index=px_f.index)
+    spec_d = BacktestSpec(rebalance='D', top_n=1, cost_bps=0)
+    r_ok = run_backtest(px_f, sig_ab, spec_d)        # 无涨跌停：d3 按 8 卖出 A
+    assert abs(r_ok.nav.iloc[-1] - 0.8) < 1e-12, r_ok.nav.tolist()
+    cs = pd.DataFrame(True, index=px_f.index, columns=px_f.columns)
+    cs.loc[px_f.index[3], 'A'] = False               # d3 A 跌停不可卖
+    r_lim = run_backtest(px_f, sig_ab, spec_d, can_sell=cs)
+    assert abs(r_lim.nav.iloc[3] - 0.8) < 1e-12, r_lim.nav.tolist()   # d3 卖不出，仍持 A
+    assert abs(r_lim.nav.iloc[-1] - 0.6) < 1e-12, r_lim.nav.tolist()  # d4 打开按 6 卖出
+
+    # 3g) 涨停顺延买入：d2 要买 B 但涨停 → 买不进；d3 打开后按 d3 价买（现金约束部分成交）
+    #     B: 10,10,12,13,13 → 无限制 13/12=1.0833；顺延到 d3 只能按 13 买 1 元 → 1.0
+    px_u = pd.DataFrame({'A': [10.0] * 5,
+                         'B': [10.0, 10.0, 12.0, 13.0, 13.0]},
+                        index=pd.bdate_range('2023-01-02', periods=5))
+    sig_ab2 = pd.DataFrame({'A': [1.0, 0.0, 0.0, 0.0, 0.0],
+                            'B': [0.0, 1.0, 1.0, 1.0, 1.0]}, index=px_u.index)
+    r_u0 = run_backtest(px_u, sig_ab2, spec_d)
+    assert abs(r_u0.nav.iloc[-1] - 13.0 / 12.0) < 1e-12, r_u0.nav.tolist()
+    cb = pd.DataFrame(True, index=px_u.index, columns=px_u.columns)
+    cb.loc[px_u.index[2], 'B'] = False               # d2 B 涨停不可买
+    r_u1 = run_backtest(px_u, sig_ab2, spec_d, can_buy=cb)
+    assert abs(r_u1.nav.iloc[-1] - 1.0) < 1e-12, r_u1.nav.tolist()
 
     # 3c) sharpe_significance：单调上涨净值 PSR→1；纯噪声高试次数 DSR < PSR
     from strategy_kit import sharpe_significance

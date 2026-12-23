@@ -6,8 +6,11 @@
 - **T+1 成交**：信号日 t 用 t 收盘数据选股，仓位在 t 的下一交易日收盘成交
   （信号日收盘与成交同日=零延迟前视；信号在最后交易日则无成交日、不建仓）
 - 净值：成交间每股 buy-and-hold，组合 = 仓位×持仓增长均值 + (1-仓位)×现金
-- 成本：cost_bps × 证券成交名义 Σ|Δw_证券|（买卖双腿各按单边费率收，现金腿不计费），
-  在成交段从净值扣除；turnover 字段仍报单边换手率 Σ|Δw|/2（含现金腿）
+- 成本：cost_bps × 证券成交名义（买/卖各按单边费率收），现金腿不计费；
+  turnover 字段仍报计划口径单边换手率 Σ|Δw|/2（含现金腿）
+- **涨跌停/停牌（框架级支持）**：可选 `can_buy` / `can_sell` 掩码（date×code 布尔，
+  False=当日不可成交）——涨停不可买、跌停不可卖、停牌两侧皆不可；
+  未成交的腿**顺延**逐日重试，直到成交或被下一次调仓目标覆盖
 """
 import math
 from dataclasses import dataclass
@@ -74,14 +77,28 @@ def _exposure_at(exp, t) -> float:
     return min(max(float(s.iloc[-1]), 0.0), 1.0)
 
 
+def _mask_ndarray(mask, close):
+    """可选 date×code 可交易掩码 → 与 close 对齐的 bool 二维数组（缺失当 True）。"""
+    if mask is None:
+        return None
+    return (mask.reindex(index=close.index, columns=close.columns)
+            .fillna(True).astype(bool).to_numpy())
+
+
 def run_backtest(close, signal, spec, benchmark=None,
-                 start=None, end=None) -> BacktestResult:
+                 start=None, end=None, can_buy=None, can_sell=None) -> BacktestResult:
     """close: date×code 复权价；signal: date×code 打分(NaN=不可选)。
 
     每个调仓日 t 用 signal 截面(非NaN)降序取 top_n，等权建仓，
     **在 t 的下一交易日收盘成交**（T+1），持有到下一次成交日。
     spec.exposure 控制总仓位（0~1，其余留现金）：float 固定，或 date→仓位 Series
     （如择时模型输出；每个调仓日取 ≤t 的最后一个值）。
+
+    can_buy / can_sell：可选 date×code 布尔宽表，False=当日不可成交（缺失=True）。
+    - 涨停不可买 → can_buy=False；跌停不可卖 → can_sell=False；停牌两侧皆 False
+    - 收盘价缺失（NaN）自动视为不可成交
+    - 未成交的腿**顺延**：之后每个交易日重试，卖单先于买单；买单受可用现金约束
+      （现金不足部分成交、余量继续挂单），直到成交或被下一次调仓目标覆盖
     """
     if spec.weight != 'equal':
         raise ValueError('only weight="equal" is supported')
@@ -102,9 +119,11 @@ def run_backtest(close, signal, spec, benchmark=None,
         close, signal = close.loc[:end], signal.loc[:end]
     if len(close) < 2:
         raise ValueError('not enough trading days after slicing')
+    can_buy = _mask_ndarray(can_buy, close)
+    can_sell = _mask_ndarray(can_sell, close)
 
     # 候选调仓日中只保留 signal 截面有可选标的的日子
-    reb, picks, turns, trades, ns, exps = [], [], [], [], [], []
+    reb, picks, turns, ns, exps = [], [], [], [], []
     prev_w: dict[str, float] = {}
     for t in _reb_dates(close.index, spec.rebalance):
         if close.index.searchsorted(t, side='right') >= len(close.index):
@@ -123,8 +142,6 @@ def run_backtest(close, signal, spec, benchmark=None,
         keys = sorted(set(w) | set(prev_w))
         deltas = [abs(w.get(c, 0.0) - prev_w.get(c, 0.0)) for c in keys]
         turns.append(sum(deltas) / 2)      # 报表口径：单边换手率（含现金腿）
-        # 成本口径：证券成交名义（买+卖双腿×单边费率），现金腿不收费
-        trades.append(sum(d for c, d in zip(keys, deltas) if c != '__cash__'))
         reb.append(t)
         picks.append(ch)
         ns.append(k)
@@ -135,29 +152,83 @@ def run_backtest(close, signal, spec, benchmark=None,
         raise ValueError('no valid rebalance date with signal')
     reb = pd.DatetimeIndex(reb)
 
-    # 净值：信号日前空仓(nav=1)；**T+1 成交**——信号日 t 的仓位在次日收盘成交，
-    # 成交间 buy-and-hold 等权；成交段扣成本 cost_bps × 证券成交名义
-    # 仓位 <1 的部分为现金（收益 0）：v = 仓位×持仓增长均值 + (1-仓位)
+    # 净值：信号日前空仓(nav=1)；**T+1 收盘成交**；逐日盯市 + 股数记账
+    # （支持涨跌停/停牌顺延）。卖单先于买单；未成交的腿挂 pending，
+    # 之后每天重试，直到成交或被下一次调仓目标覆盖；现金=1-持仓市值。
     idx = close.index
-    fills = [idx[idx.searchsorted(t, side='right')] for t in reb]   # 各信号日的成交日
     px = close.ffill()
-    nav = pd.Series(1.0, index=close.index, dtype=float)
-    base = 1.0
-    for i, t in enumerate(reb):
-        f0 = fills[i]                       # 成交日（= 上一段末点，去重见下）
-        f1 = fills[i + 1] if i + 1 < len(reb) else idx[-1]
-        seg = px.loc[f0:f1].reindex(columns=picks[i])
-        growth = seg.div(seg.iloc[0], axis=1)
-        cost = 1.0 - trades[i] * spec.cost_bps / 1e4
-        e = exps[i]
-        v = base * cost * (e * growth.mean(axis=1) + (1.0 - e))
-        if i:
-            v = v.iloc[1:]          # 与上段末点重复，去重
-            if v.empty:             # 成交日即数据末日：持仓 0 天，跳过
-                continue
-        nav.loc[v.index] = v
-        base = float(v.iloc[-1])
+    Pm = px.to_numpy(dtype=float)
+    ok = close.notna().to_numpy()          # 收盘价缺失（停牌/未上市）→ 不可成交
+    col = {c: j for j, c in enumerate(px.columns)}
+    plans = {int(idx.searchsorted(t, side='right')): i for i, t in enumerate(reb)}
+    rate = spec.cost_bps / 1e4
+    eps = 1e-12
 
+    cash = 1.0
+    qty: dict[str, float] = {}
+    pending: list[tuple[str, str, float]] = []      # (side, code, shares)
+    nav_arr = np.empty(len(idx), dtype=float)
+
+    def _tradable(i, j, side):
+        if not ok[i, j]:
+            return False
+        m = can_buy if side == 'buy' else can_sell
+        return True if m is None else bool(m[i, j])
+
+    for i in range(len(idx)):
+        if i in plans:                     # 新调仓目标（信号日 t 的次日）
+            pi = plans[i]
+            ch, e = picks[pi], exps[pi]
+            val = cash + sum(q * Pm[i, col[c]] for c, q in qty.items())
+            tgt = {c: e / len(ch) for c in ch} if ch else {}
+            pending = []
+            for c in sorted(set(qty) | set(tgt)):
+                price = Pm[i, col[c]]
+                want = tgt[c] * val / price if (c in tgt and price > 0) else 0.0
+                cur = qty.get(c, 0.0)
+                if cur - want > eps:
+                    pending.append(('sell', c, cur - want))
+                elif want - cur > eps:
+                    pending.append(('buy', c, want - cur))
+        if pending:                        # 成交 + 未成交腿顺延重试
+            traded = 0.0
+            left = []
+            for side in ('sell', 'buy'):
+                for sd, c, sh in pending:
+                    if sd != side:
+                        continue
+                    j = col[c]
+                    price = Pm[i, j]
+                    if sh <= eps or not (price > 0) or not _tradable(i, j, side):
+                        left.append((sd, c, sh))
+                        continue
+                    if side == 'sell':
+                        exec_sh = min(sh, qty.get(c, 0.0))
+                        if exec_sh <= eps:
+                            continue
+                        qty[c] -= exec_sh
+                        if qty[c] <= eps:
+                            del qty[c]
+                        cash += exec_sh * price
+                    else:
+                        if cash <= eps:
+                            left.append((sd, c, sh))
+                            continue
+                        exec_sh = min(sh, cash / price)
+                        if exec_sh <= eps:
+                            left.append((sd, c, sh))
+                            continue
+                        qty[c] = qty.get(c, 0.0) + exec_sh
+                        cash -= exec_sh * price
+                    traded += exec_sh * price
+                    if sh - exec_sh > eps:
+                        left.append((sd, c, sh - exec_sh))
+            if traded > 0:
+                cash -= traded * rate       # 单边费率×成交名义（现金可能因费用略负）
+            pending = left
+        nav_arr[i] = cash + sum(q * Pm[i, col[c]] for c, q in qty.items())
+
+    nav = pd.Series(nav_arr, index=idx, dtype=float)
     turnover = pd.Series(turns, index=reb, name='turnover')
     n_picks = pd.Series(ns, index=reb, name='n_picks')
     exposure = pd.Series(exps, index=reb, name='exposure')
